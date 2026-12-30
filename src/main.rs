@@ -6,8 +6,8 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use futures::{StreamExt, stream};
-use reqwest::{Client, Url, header::SET_COOKIE};
-use serde::{Deserialize, Serialize};
+use reqwest::{Client, Url};
+use serde::Deserialize;
 
 const DEFAULT_URL: &str =
     "https://www.systembolaget.se/sortiment/vin/mousserande-vin/frankrike/champagne/";
@@ -77,28 +77,8 @@ struct StockResponse {
     stock: Option<i64>,
 }
 
-#[derive(Serialize)]
-struct TgmCookie {
-    state: TgmState,
-    version: u8,
-}
-
-#[derive(Serialize)]
-struct TgmState {
-    option: &'static str,
-    #[serde(rename = "optionOnline")]
-    option_online: Option<()>,
-    #[serde(rename = "latestAgentIds")]
-    latest_agent_ids: Vec<String>,
-    #[serde(rename = "latestStoreIds")]
-    latest_store_ids: Vec<String>,
-    #[serde(rename = "latestPostalCodes")]
-    latest_postal_codes: Vec<String>,
-}
-
 #[derive(Clone)]
 struct AppConfig {
-    cookies_file: String,
     output_file: String,
     url: String,
     api_key: String,
@@ -111,7 +91,7 @@ impl AppConfig {
         let args: Vec<String> = env::args().collect();
         if args.iter().any(|arg| arg == "--help" || arg == "-h") {
             println!(
-                "Usage: sbstores [--clear-cache] [cookies.txt [output.html]]\n\
+                "Usage: sbstores [--clear-cache] [output.html]\n\
                  Optional environment variable: SYSBOLAGET_API_KEY"
             );
             std::process::exit(0);
@@ -126,12 +106,8 @@ impl AppConfig {
             .context("could not determine OS cache directory")?
             .join("sbstores");
         Ok(Self {
-            cookies_file: positional
-                .first()
-                .map(|arg| (*arg).clone())
-                .unwrap_or_else(|| "cookies.txt".into()),
             output_file: positional
-                .get(1)
+                .first()
                 .map(|arg| (*arg).clone())
                 .unwrap_or_else(|| "champagne_matrix.html".into()),
             url: env::var("SYSBOLAGET_URL").unwrap_or_else(|_| DEFAULT_URL.into()),
@@ -150,32 +126,28 @@ struct StoreSearchResponse {
 
 async fn fetch_stores(client: &Client, api_key: &str, cache_dir: &Path) -> Result<Vec<Store>> {
     let url = format!("{API_BASE}/v1/sitesearch/site/");
-    let body = cached_get_text(client, cache_dir, &url, Some(api_key), None, None).await?;
+    let body = cached_get_text(client, cache_dir, &url, Some(api_key), None).await?;
     let response: StoreSearchResponse =
         serde_json::from_str(&body).context("invalid store search response")?;
     Ok(response.stores)
 }
 
-fn cache_key(url: &str, cookie: Option<&str>) -> String {
-    let mut bytes = url.as_bytes().to_vec();
-    if let Some(cookie) = cookie {
-        bytes.push(0);
-        bytes.extend_from_slice(cookie.as_bytes());
-    }
+fn cache_key(url: &str) -> String {
+    let bytes = url.as_bytes();
     let mut hash = 0xcbf29ce484222325_u64;
     for byte in bytes {
-        hash ^= u64::from(byte);
+        hash ^= u64::from(*byte);
         hash = hash.wrapping_mul(0x100000001b3);
     }
     format!("{hash:016x}")
 }
 
-fn cache_path(cache_dir: &Path, url: &str, cookie: Option<&str>) -> PathBuf {
-    cache_dir.join(format!("{}.json", cache_key(url, cookie)))
+fn cache_path(cache_dir: &Path, url: &str) -> PathBuf {
+    cache_dir.join(format!("{}.json", cache_key(url)))
 }
 
-fn read_cache(cache_dir: &Path, url: &str, cookie: Option<&str>) -> Option<String> {
-    let path = cache_path(cache_dir, url, cookie);
+fn read_cache(cache_dir: &Path, url: &str) -> Option<String> {
+    let path = cache_path(cache_dir, url);
     match fs::read_to_string(path) {
         Ok(value) => Some(value),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
@@ -186,10 +158,10 @@ fn read_cache(cache_dir: &Path, url: &str, cookie: Option<&str>) -> Option<Strin
     }
 }
 
-fn write_cache(cache_dir: &Path, url: &str, cookie: Option<&str>, value: &str) -> Result<()> {
+fn write_cache(cache_dir: &Path, url: &str, value: &str) -> Result<()> {
     fs::create_dir_all(cache_dir)
         .with_context(|| format!("failed to create cache directory {}", cache_dir.display()))?;
-    fs::write(cache_path(cache_dir, url, cookie), value)
+    fs::write(cache_path(cache_dir, url), value)
         .with_context(|| format!("failed to write cache for {url}"))
 }
 
@@ -198,19 +170,15 @@ async fn cached_get_text(
     cache_dir: &Path,
     url: &str,
     api_key: Option<&str>,
-    cookie: Option<&str>,
     referer: Option<&str>,
 ) -> Result<String> {
-    if let Some(value) = read_cache(cache_dir, url, cookie) {
+    if let Some(value) = read_cache(cache_dir, url) {
         return Ok(value);
     }
 
     let mut request = client.get(url);
     if let Some(api_key) = api_key {
         request = request.header("Ocp-Apim-Subscription-Key", api_key);
-    }
-    if let Some(cookie) = cookie {
-        request = request.header("Cookie", cookie);
     }
     if let Some(referer) = referer {
         request = request.header("Referer", referer);
@@ -221,124 +189,8 @@ async fn cached_get_text(
     if !status.is_success() {
         bail!("request to {url} returned {status}: {body}");
     }
-    write_cache(cache_dir, url, cookie, &body)?;
+    write_cache(cache_dir, url, &body)?;
     Ok(body)
-}
-
-fn parse_cookies(path: &Path) -> Result<HashMap<String, String>> {
-    let text =
-        fs::read_to_string(path).with_context(|| format!("failed to read {}", path.display()))?;
-    let lines: Vec<&str> = text.lines().map(str::trim).collect();
-    let mut cookies = HashMap::new();
-    let mut index = 0;
-
-    while index + 1 < lines.len() {
-        let name = lines[index];
-        let value = lines[index + 1];
-        if name.is_empty() {
-            index += 1;
-            continue;
-        }
-        if value.is_empty() {
-            index += 2;
-            continue;
-        }
-        if name == "systembolaget.tgm" && value.starts_with('{') {
-            cookies.insert(name.to_string(), value.to_string());
-        } else {
-            cookies.insert(name.to_string(), value.to_string());
-        }
-        index += 2;
-    }
-
-    cookies.remove("systembolaget.tgm");
-    Ok(cookies)
-}
-
-async fn resolve_genesys_user_id(
-    client: &Client,
-    cache_dir: &Path,
-    target_url: &str,
-) -> Result<String> {
-    let cache_file = cache_dir.join("genesys_user_id.json");
-    if let Ok(value) = fs::read_to_string(&cache_file) {
-        if let Ok(value) = serde_json::from_str::<String>(&value) {
-            return Ok(value);
-        }
-    }
-
-    let response = client
-        .get(target_url)
-        .send()
-        .await
-        .with_context(|| format!("failed to resolve genesys_user_id from {target_url}"))?;
-    for cookie in response.headers().get_all(SET_COOKIE) {
-        let cookie = cookie
-            .to_str()
-            .with_context(|| "invalid Set-Cookie header")?;
-        if let Some(value) = cookie.strip_prefix("systembolaget.genesys_user_id=") {
-            let value = value.split(';').next().unwrap_or_default();
-            if !value.is_empty() {
-                fs::create_dir_all(cache_dir)?;
-                fs::write(&cache_file, serde_json::to_string(value)?)?;
-                return Ok(value.to_string());
-            }
-        }
-    }
-
-    let address = client
-        .get("https://api.ipify.org")
-        .send()
-        .await
-        .context("failed to resolve public IP address")?
-        .error_for_status()?
-        .text()
-        .await
-        .context("failed to read public IP address")?;
-    let address = address.trim();
-    if address.is_empty() {
-        bail!("public IP address response was empty");
-    }
-    fs::create_dir_all(cache_dir)?;
-    fs::write(&cache_file, serde_json::to_string(address)?)?;
-    Ok(address.to_string())
-}
-
-fn cookie_header(static_cookies: &HashMap<String, String>, store_id: &str) -> Result<String> {
-    let mut cookies = static_cookies.clone();
-    let tgm = TgmCookie {
-        state: TgmState {
-            option: "in_store",
-            option_online: None,
-            latest_agent_ids: vec![],
-            latest_store_ids: vec![store_id.to_string()],
-            latest_postal_codes: vec![],
-        },
-        version: 0,
-    };
-    let tgm = serde_json::to_string(&tgm)?;
-    cookies.insert("systembolaget.tgm".into(), percent_encode(&tgm));
-
-    let mut entries: Vec<_> = cookies.into_iter().collect();
-    entries.sort_by(|a, b| a.0.cmp(&b.0));
-    Ok(entries
-        .into_iter()
-        .map(|(name, value)| format!("{name}={value}"))
-        .collect::<Vec<_>>()
-        .join("; "))
-}
-
-fn percent_encode(value: &str) -> String {
-    let mut encoded = String::new();
-    for byte in value.bytes() {
-        match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                encoded.push(char::from(byte));
-            }
-            _ => encoded.push_str(&format!("%{byte:02X}")),
-        }
-    }
-    encoded
 }
 
 async fn fetch_search_page(
@@ -347,7 +199,6 @@ async fn fetch_search_page(
     cache_dir: &Path,
     base_url: &str,
     store_id: &str,
-    cookies: &HashMap<String, String>,
     page: usize,
 ) -> Result<SearchResponse> {
     let mut url = Url::parse(&format!("{API_BASE}/v2/productsearch/search"))?;
@@ -361,13 +212,11 @@ async fn fetch_search_page(
         .append_pair("storeId", store_id)
         .append_pair("isInStoreAssortmentSearch", "true");
 
-    let cookie = cookie_header(cookies, store_id)?;
     let body = cached_get_text(
         client,
         cache_dir,
         url.as_str(),
         Some(api_key),
-        Some(&cookie),
         Some(base_url),
     )
     .await
@@ -382,19 +231,15 @@ async fn fetch_store_products(
     cache_dir: &Path,
     base_url: &str,
     store_id: &str,
-    cookies: &HashMap<String, String>,
 ) -> Result<Vec<Product>> {
-    let first =
-        fetch_search_page(client, api_key, cache_dir, base_url, store_id, cookies, 1).await?;
+    let first = fetch_search_page(client, api_key, cache_dir, base_url, store_id, 1).await?;
     let total_pages = first.metadata.total_pages.max(1);
     let mut products = first.products;
     for page in 2..=total_pages {
         products.extend(
-            fetch_search_page(
-                client, api_key, cache_dir, base_url, store_id, cookies, page,
-            )
-            .await?
-            .products,
+            fetch_search_page(client, api_key, cache_dir, base_url, store_id, page)
+                .await?
+                .products,
         );
     }
     Ok(products)
@@ -407,20 +252,13 @@ async fn fetch_stock(
     base_url: &str,
     store_id: &str,
     product_id: &str,
-    cookies: &HashMap<String, String>,
 ) -> Result<i64> {
     let url = format!("{API_BASE}/v1/stockbalance/store/{store_id}/{product_id}");
-    let cookie = cookie_header(cookies, store_id)?;
-    let body = cached_get_text(
-        client,
-        cache_dir,
-        &url,
-        Some(api_key),
-        Some(&cookie),
-        Some(base_url),
-    )
-    .await
-    .with_context(|| format!("stock request failed for store {store_id}, product {product_id}"))?;
+    let body = cached_get_text(client, cache_dir, &url, Some(api_key), Some(base_url))
+        .await
+        .with_context(|| {
+            format!("stock request failed for store {store_id}, product {product_id}")
+        })?;
     let stock: StockResponse = serde_json::from_str(&body)
         .with_context(|| format!("invalid stock response for store {store_id}"))?;
     Ok(stock.stock.unwrap_or(0))
@@ -870,13 +708,9 @@ async fn main() -> Result<()> {
         }
         println!("Cleared cache at {}", config.cache_dir.display());
     }
-    let static_cookies = parse_cookies(Path::new(&config.cookies_file))?;
     let client = Client::builder()
         .user_agent("Mozilla/5.0 (compatible; Firefox/1.0)")
         .build()?;
-    let mut static_cookies = static_cookies;
-    let genesys_user_id = resolve_genesys_user_id(&client, &config.cache_dir, &config.url).await?;
-    static_cookies.insert("systembolaget.genesys_user_id".into(), genesys_user_id);
     let mut stores = fetch_stores(&client, &config.api_key, &config.cache_dir).await?;
     stores.retain(|store| !store.opening_hours.is_empty());
     if stores.is_empty() {
@@ -888,7 +722,6 @@ async fn main() -> Result<()> {
         .map(|store| {
             let client = client.clone();
             let config = &config;
-            let static_cookies = &static_cookies;
             async move {
                 let products = fetch_store_products(
                     &client,
@@ -896,7 +729,6 @@ async fn main() -> Result<()> {
                     &config.cache_dir,
                     &config.url,
                     &store.site_id,
-                    static_cookies,
                 )
                 .await?;
                 Ok::<_, anyhow::Error>((store, products))
@@ -951,7 +783,6 @@ async fn main() -> Result<()> {
         .map(|(store_id, product_id)| {
             let client = client.clone();
             let config = &config;
-            let static_cookies = &static_cookies;
             async move {
                 let stock = fetch_stock(
                     &client,
@@ -960,7 +791,6 @@ async fn main() -> Result<()> {
                     &config.url,
                     &store_id,
                     &product_id,
-                    static_cookies,
                 )
                 .await?;
                 Ok::<_, anyhow::Error>((store_id, product_id, stock))
