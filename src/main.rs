@@ -7,12 +7,12 @@ use std::{
 use anyhow::{Context, Result, bail};
 use futures::{StreamExt, stream};
 use reqwest::{Client, Url};
+use rusqlite::{Connection, OptionalExtension};
 use serde::Deserialize;
 
 const DEFAULT_URL: &str =
     "https://www.systembolaget.se/sortiment/vin/mousserande-vin/frankrike/champagne/";
 const API_BASE: &str = "https://api-extern.systembolaget.se/sb-api-ecommerce";
-const DEFAULT_API_KEY: &str = "";
 const SEARCH_SIZE: usize = 30;
 
 #[derive(Clone, Debug, Deserialize)]
@@ -81,7 +81,6 @@ struct StockResponse {
 struct AppConfig {
     output_file: String,
     url: String,
-    api_key: String,
     cache_dir: PathBuf,
     clear_cache: bool,
 }
@@ -90,10 +89,7 @@ impl AppConfig {
     fn from_args() -> Result<Self> {
         let args: Vec<String> = env::args().collect();
         if args.iter().any(|arg| arg == "--help" || arg == "-h") {
-            println!(
-                "Usage: sbstores [--clear-cache] [output.html]\n\
-                 Optional environment variable: SYSBOLAGET_API_KEY"
-            );
+            println!("Usage: sbstores [--clear-cache] [output.html]");
             std::process::exit(0);
         }
         let clear_cache = args.iter().any(|arg| arg == "--clear-cache");
@@ -111,7 +107,6 @@ impl AppConfig {
                 .map(|arg| (*arg).clone())
                 .unwrap_or_else(|| "champagne_matrix.html".into()),
             url: env::var("SYSBOLAGET_URL").unwrap_or_else(|_| DEFAULT_URL.into()),
-            api_key: env::var("SYSBOLAGET_API_KEY").unwrap_or_else(|_| DEFAULT_API_KEY.into()),
             cache_dir,
             clear_cache,
         })
@@ -124,9 +119,9 @@ struct StoreSearchResponse {
     stores: Vec<Store>,
 }
 
-async fn fetch_stores(client: &Client, api_key: &str, cache_dir: &Path) -> Result<Vec<Store>> {
+async fn fetch_stores(client: &Client, cache_dir: &Path) -> Result<Vec<Store>> {
     let url = format!("{API_BASE}/v1/sitesearch/site/");
-    let body = cached_get_text(client, cache_dir, &url, Some(api_key), None).await?;
+    let body = cached_get_text(client, cache_dir, &url, None).await?;
     let response: StoreSearchResponse =
         serde_json::from_str(&body).context("invalid store search response")?;
     Ok(response.stores)
@@ -142,15 +137,74 @@ fn cache_key(url: &str) -> String {
     format!("{hash:016x}")
 }
 
-fn cache_path(cache_dir: &Path, url: &str) -> PathBuf {
-    cache_dir.join(format!("{}.json", cache_key(url)))
+fn cache_db_path(cache_dir: &Path) -> PathBuf {
+    cache_dir.join("cache.db")
+}
+
+fn open_cache_db(cache_dir: &Path) -> Result<Connection> {
+    fs::create_dir_all(cache_dir)
+        .with_context(|| format!("failed to create cache directory {}", cache_dir.display()))?;
+    let connection = Connection::open(cache_db_path(cache_dir)).with_context(|| {
+        format!(
+            "failed to open cache database {}",
+            cache_db_path(cache_dir).display()
+        )
+    })?;
+    connection.busy_timeout(std::time::Duration::from_secs(5))?;
+    connection.execute(
+        "CREATE TABLE IF NOT EXISTS cache_entries (
+            cache_key TEXT PRIMARY KEY,
+            body TEXT NOT NULL
+        )",
+        [],
+    )?;
+    Ok(connection)
+}
+
+fn initialize_cache(cache_dir: &Path) -> Result<()> {
+    let connection = open_cache_db(cache_dir)?;
+    let entries = fs::read_dir(cache_dir)
+        .with_context(|| format!("failed to read cache directory {}", cache_dir.display()))?
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| {
+            entry
+                .path()
+                .extension()
+                .is_some_and(|extension| extension == "json")
+        })
+        .collect::<Vec<_>>();
+
+    for entry in entries {
+        let path = entry.path();
+        let cache_key = path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .context("invalid cache file name")?;
+        let body = fs::read_to_string(&path)
+            .with_context(|| format!("failed to read legacy cache file {}", path.display()))?;
+        connection.execute(
+            "INSERT OR REPLACE INTO cache_entries (cache_key, body) VALUES (?1, ?2)",
+            (cache_key, body),
+        )?;
+        fs::remove_file(&path)
+            .with_context(|| format!("failed to remove legacy cache file {}", path.display()))?;
+    }
+    Ok(())
 }
 
 fn read_cache(cache_dir: &Path, url: &str) -> Option<String> {
-    let path = cache_path(cache_dir, url);
-    match fs::read_to_string(path) {
-        Ok(value) => Some(value),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+    let cache_key = cache_key(url);
+    match open_cache_db(cache_dir).and_then(|connection| {
+        connection
+            .query_row(
+                "SELECT body FROM cache_entries WHERE cache_key = ?1",
+                [cache_key],
+                |row| row.get(0),
+            )
+            .optional()
+            .context("failed to read cache entry")
+    }) {
+        Ok(value) => value,
         Err(error) => {
             eprintln!("Warning: failed to read cache: {error}");
             None
@@ -159,17 +213,18 @@ fn read_cache(cache_dir: &Path, url: &str) -> Option<String> {
 }
 
 fn write_cache(cache_dir: &Path, url: &str, value: &str) -> Result<()> {
-    fs::create_dir_all(cache_dir)
-        .with_context(|| format!("failed to create cache directory {}", cache_dir.display()))?;
-    fs::write(cache_path(cache_dir, url), value)
-        .with_context(|| format!("failed to write cache for {url}"))
+    let connection = open_cache_db(cache_dir)?;
+    connection.execute(
+        "INSERT OR REPLACE INTO cache_entries (cache_key, body) VALUES (?1, ?2)",
+        (cache_key(url), value),
+    )?;
+    Ok(())
 }
 
 async fn cached_get_text(
     client: &Client,
     cache_dir: &Path,
     url: &str,
-    api_key: Option<&str>,
     referer: Option<&str>,
 ) -> Result<String> {
     if let Some(value) = read_cache(cache_dir, url) {
@@ -177,9 +232,6 @@ async fn cached_get_text(
     }
 
     let mut request = client.get(url);
-    if let Some(api_key) = api_key {
-        request = request.header("Ocp-Apim-Subscription-Key", api_key);
-    }
     if let Some(referer) = referer {
         request = request.header("Referer", referer);
     }
@@ -195,7 +247,6 @@ async fn cached_get_text(
 
 async fn fetch_search_page(
     client: &Client,
-    api_key: &str,
     cache_dir: &Path,
     base_url: &str,
     store_id: &str,
@@ -212,32 +263,25 @@ async fn fetch_search_page(
         .append_pair("storeId", store_id)
         .append_pair("isInStoreAssortmentSearch", "true");
 
-    let body = cached_get_text(
-        client,
-        cache_dir,
-        url.as_str(),
-        Some(api_key),
-        Some(base_url),
-    )
-    .await
-    .with_context(|| format!("search request failed for store {store_id}, page {page}"))?;
+    let body = cached_get_text(client, cache_dir, url.as_str(), Some(base_url))
+        .await
+        .with_context(|| format!("search request failed for store {store_id}, page {page}"))?;
     serde_json::from_str(&body)
         .with_context(|| format!("invalid search response for store {store_id}"))
 }
 
 async fn fetch_store_products(
     client: &Client,
-    api_key: &str,
     cache_dir: &Path,
     base_url: &str,
     store_id: &str,
 ) -> Result<Vec<Product>> {
-    let first = fetch_search_page(client, api_key, cache_dir, base_url, store_id, 1).await?;
+    let first = fetch_search_page(client, cache_dir, base_url, store_id, 1).await?;
     let total_pages = first.metadata.total_pages.max(1);
     let mut products = first.products;
     for page in 2..=total_pages {
         products.extend(
-            fetch_search_page(client, api_key, cache_dir, base_url, store_id, page)
+            fetch_search_page(client, cache_dir, base_url, store_id, page)
                 .await?
                 .products,
         );
@@ -247,14 +291,13 @@ async fn fetch_store_products(
 
 async fn fetch_stock(
     client: &Client,
-    api_key: &str,
     cache_dir: &Path,
     base_url: &str,
     store_id: &str,
     product_id: &str,
 ) -> Result<i64> {
     let url = format!("{API_BASE}/v1/stockbalance/store/{store_id}/{product_id}");
-    let body = cached_get_text(client, cache_dir, &url, Some(api_key), Some(base_url))
+    let body = cached_get_text(client, cache_dir, &url, Some(base_url))
         .await
         .with_context(|| {
             format!("stock request failed for store {store_id}, product {product_id}")
@@ -708,10 +751,11 @@ async fn main() -> Result<()> {
         }
         println!("Cleared cache at {}", config.cache_dir.display());
     }
+    initialize_cache(&config.cache_dir)?;
     let client = Client::builder()
         .user_agent("Mozilla/5.0 (compatible; Firefox/1.0)")
         .build()?;
-    let mut stores = fetch_stores(&client, &config.api_key, &config.cache_dir).await?;
+    let mut stores = fetch_stores(&client, &config.cache_dir).await?;
     stores.retain(|store| !store.opening_hours.is_empty());
     if stores.is_empty() {
         bail!("store endpoint returned no stores");
@@ -723,14 +767,9 @@ async fn main() -> Result<()> {
             let client = client.clone();
             let config = &config;
             async move {
-                let products = fetch_store_products(
-                    &client,
-                    &config.api_key,
-                    &config.cache_dir,
-                    &config.url,
-                    &store.site_id,
-                )
-                .await?;
+                let products =
+                    fetch_store_products(&client, &config.cache_dir, &config.url, &store.site_id)
+                        .await?;
                 Ok::<_, anyhow::Error>((store, products))
             }
         })
@@ -786,7 +825,6 @@ async fn main() -> Result<()> {
             async move {
                 let stock = fetch_stock(
                     &client,
-                    &config.api_key,
                     &config.cache_dir,
                     &config.url,
                     &store_id,
